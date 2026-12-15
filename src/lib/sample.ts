@@ -1,3 +1,4 @@
+import { backfillSeries } from './series'
 import { db, now, type Book, type Copy, type Format, type Ownership, type ReadingStatus, type Mood } from '../db'
 
 type S = [string, string, number, number, ReadingStatus, Ownership, Format | null, number | undefined, string | undefined, number | undefined, Mood[], string[]]
@@ -46,4 +47,5 @@ export async function loadSampleLibrary() {
       { name: 'Lent out', kind: 'smart', rule: { ownerships: ['Lent out'] }, bookIds: [], createdAt: now() },
     ])
   })
+  backfillSeries()
 }

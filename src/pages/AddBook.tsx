@@ -6,6 +6,7 @@ import { db, FORMATS, now, type Book, type Format, type Ownership, type ReadingS
 import { Cover, Pills, Segmented, Svg, toast } from '../components/ui'
 import { authorLine } from '../lib/format'
 import { inferMoods } from '../lib/moods'
+import { cacheMembers, enrichBook, lookupSeries, type SeriesMatch } from '../lib/series'
 import { looksLikeIsbn, lookupIsbn, resultToBook, searchBooks, type SearchResult } from '../lib/openlibrary'
 
 type Mode = 'Scan' | 'Search' | 'Manual'
@@ -146,6 +147,9 @@ function Confirm({ result, onCancel, onAdded }: { result: SearchResult; onCancel
   const [seriesPosition, setSeriesPosition] = useState('')
   const [dupe, setDupe] = useState<Book | null>(null)
   const [saved, setSaved] = useState<Book | null>(null)
+  const [lookup, setLookup] = useState<'looking' | 'found' | 'none' | 'failed'>('looking')
+  const [match, setMatch] = useState<SeriesMatch | null>(null)
+  const touched = useRef(false)
 
   useEffect(() => {
     const t = result.title.toLowerCase()
@@ -153,11 +157,20 @@ function Confirm({ result, onCancel, onAdded }: { result: SearchResult; onCancel
       .filter((b) => (!!result.olKey && b.olKey === result.olKey) || (!!result.isbn && b.isbn === result.isbn) || (b.title.toLowerCase() === t && b.authors[0] === result.authors[0]))
       .first()
       .then((d) => setDupe(d ?? null))
-    // Suggest a series from books by the same author already in the library.
-    db.books.filter((b) => !!b.seriesName && b.authors[0] === result.authors[0]).toArray().then((same) => {
-      if (same.length && !seriesName) setSeriesName(same[0].seriesName!)
-    })
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // Look the series up online and prefill it, unless the reader has started typing their own.
+    const ctl = new AbortController()
+    setLookup('looking')
+    lookupSeries(result, ctl.signal)
+      .then((m) => {
+        setMatch(m)
+        setLookup(m ? 'found' : 'none')
+        if (m && !touched.current) {
+          setSeriesName(m.name)
+          setSeriesPosition(m.position != null ? String(m.position) : '')
+        }
+      })
+      .catch((e) => { if (e.name !== 'AbortError') setLookup('failed') })
+    return () => ctl.abort()
   }, [result])
 
   const owning = own === 'Owned' || own === 'On order'
@@ -168,6 +181,9 @@ function Confirm({ result, onCancel, onAdded }: { result: SearchResult; onCancel
       ownership: own,
       seriesName: seriesName.trim() || undefined,
       seriesPosition: seriesPosition ? Number(seriesPosition) : undefined,
+      seriesQid: match?.qid && match.name === seriesName.trim() ? match.qid : undefined,
+      // If the lookup didn't finish, the background check will try again later.
+      seriesChecked: lookup === 'found' || lookup === 'none',
       readCount: status === 'Finished' ? 1 : 0,
       startedAt: status === 'Reading' ? now() : undefined,
       finishedAt: status === 'Finished' ? now() : undefined,
@@ -177,6 +193,8 @@ function Confirm({ result, onCancel, onAdded }: { result: SearchResult; onCancel
     }
     const id = (await db.books.add(book)) as number
     if (owning) await db.copies.add({ bookId: id, format, acquiredAt: now() })
+    if (book.seriesQid) cacheMembers({ name: book.seriesName!, qid: book.seriesQid }).catch(() => {})
+    else if (!book.seriesChecked || (book.seriesName && !match)) enrichBook({ ...book, id }).catch(() => {})
     navigator.vibrate?.(12)
     setSaved({ ...book, id })
   }
@@ -227,9 +245,12 @@ function Confirm({ result, onCancel, onAdded }: { result: SearchResult; onCancel
       <div className="stack" style={{ gap: 6 }}><p className="label">Ownership</p><Pills label="Ownership" tone="wine" options={OWN_OPTS} value={own as (typeof OWN_OPTS)[number]} onChange={setOwn} /></div>
       {owning && <div className="stack" style={{ gap: 6 }}><p className="label">Format</p><Pills label="Format" options={FORMATS} value={format} onChange={setFormat} /></div>}
       <div className="grid2" style={{ gridTemplateColumns: '2fr 1fr' }}>
-        <label className="form-label">Series (optional)<input className="input" value={seriesName} onChange={(e) => setSeriesName(e.target.value)} placeholder="e.g. Mistborn" /></label>
-        <label className="form-label">Book #<input className="input" inputMode="decimal" value={seriesPosition} onChange={(e) => setSeriesPosition(e.target.value)} /></label>
+        <label className="form-label">Series<input className="input" value={seriesName} onChange={(e) => { touched.current = true; setSeriesName(e.target.value) }} placeholder={lookup === 'looking' ? 'Looking it up…' : 'None'} /></label>
+        <label className="form-label">Book #<input className="input" inputMode="decimal" value={seriesPosition} onChange={(e) => { touched.current = true; setSeriesPosition(e.target.value) }} /></label>
       </div>
+      <p className="xs muted" style={{ marginTop: -6 }}>
+        {lookup === 'looking' ? 'Finding the series…' : lookup === 'found' ? 'Series found online. Change it if it looks wrong.' : lookup === 'none' ? 'No series found. Type one in if it belongs to one.' : "Couldn't check the series right now. We'll try again later."}
+      </p>
       <button className="btn primary block" onClick={add}>{dupe ? 'Add as a separate book anyway' : 'Add to library'}</button>
     </div>
   )
@@ -254,6 +275,8 @@ function Manual() {
       addedAt: now(), updatedAt: now(),
     })
     toast(`Added "${f.title.trim()}"`)
+    const added = await db.books.get(id)
+    if (added) enrichBook(added).catch(() => {})
     nav(`/book/${id}`, { replace: true })
   }
   return (

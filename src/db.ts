@@ -26,6 +26,10 @@ export interface Book {
   isbn?: string
   seriesName?: string
   seriesPosition?: number
+  /** Wikidata id of the series, when known. */
+  seriesQid?: string
+  /** Set once we've tried to look the series up online, so we don't keep asking. */
+  seriesChecked?: boolean
 
   status: ReadingStatus
   ownership: Ownership
@@ -88,6 +92,21 @@ export interface Shelf {
   createdAt: string
 }
 
+/** A series as published, cached from Wikidata so we can show books the reader doesn't have. */
+export interface SeriesMember {
+  title: string
+  position?: number
+  year?: number
+  qid: string
+}
+export interface SeriesInfo {
+  name: string
+  qid: string
+  author?: string
+  members: SeriesMember[]
+  fetchedAt: string
+}
+
 export interface Setting {
   key: string
   value: unknown
@@ -100,6 +119,7 @@ export const db = new Dexie('unread') as Dexie & {
   journal: EntityTable<JournalEntry, 'id'>
   shelves: EntityTable<Shelf, 'id'>
   settings: EntityTable<Setting, 'key'>
+  series: EntityTable<SeriesInfo, 'name'>
 }
 
 db.version(1).stores({
@@ -109,6 +129,10 @@ db.version(1).stores({
   journal: '++id, bookId, createdAt',
   shelves: '++id, name',
   settings: 'key',
+})
+
+db.version(2).stores({
+  series: 'name, qid',
 })
 
 export const now = () => new Date().toISOString()

@@ -6,6 +6,7 @@ import { Bar, Pills, Sheet, toast } from '../components/ui'
 import { finishedIn, useBooks, useGoal, useSessions } from '../lib/hooks'
 import { download, exportJson, importCsv, restoreJson } from '../lib/importexport'
 import { loadSampleLibrary } from '../lib/sample'
+import { backfillSeries } from '../lib/series'
 
 const MONTHS = ['J', 'F', 'M', 'A', 'M', 'J', 'J', 'A', 'S', 'O', 'N', 'D']
 type Theme = 'Automatic' | 'Light' | 'Dark'
@@ -48,13 +49,17 @@ export default function Profile() {
 
   const onCsv = async (f?: File) => {
     if (!f) return
-    try { const r = await importCsv(await f.text()); toast(`Imported ${r.added} book${r.added === 1 ? '' : 's'}${r.skipped ? `, skipped ${r.skipped} already here` : ''}`) }
+    try {
+      const r = await importCsv(await f.text())
+      toast(`Imported ${r.added} book${r.added === 1 ? '' : 's'}${r.skipped ? `, skipped ${r.skipped} already here` : ''}. Finding their series…`)
+      backfillSeries()
+    }
     catch (e) { toast((e as Error).message) }
   }
   const onBackup = async (f?: File) => {
     if (!f) return
     if (!confirm('Restoring replaces everything in your library with the backup. Continue?')) return
-    try { await restoreJson(await f.text()); toast('Library restored') } catch (e) { toast((e as Error).message) }
+    try { await restoreJson(await f.text()); toast('Library restored'); backfillSeries() } catch (e) { toast((e as Error).message) }
   }
 
   return (

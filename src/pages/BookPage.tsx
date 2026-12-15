@@ -4,6 +4,9 @@ import { useLiveQuery } from 'dexie-react-hooks'
 import { db, deleteBook, FORMATS, MOODS, now, OWNERSHIPS, READING_STATUSES, setStatus, updateBook, type Book, type Format } from '../db'
 import { BackButton, Cover, Pills, Sheet, Stars, Svg, toast } from '../components/ui'
 import { authorLine, daysBetween, fmtDate } from '../lib/format'
+import { SeriesList } from '../components/SeriesList'
+import { useSeriesInfo } from '../lib/hooks'
+import { enrichBook, mergeSeries } from '../lib/series'
 
 export default function BookPage() {
   const id = Number(useParams().id)
@@ -16,6 +19,10 @@ export default function BookPage() {
   const [addingCopy, setAddingCopy] = useState(false)
   const [note, setNote] = useState<'note' | 'quote' | null>(null)
   const [review, setReview] = useState<string | null>(null)
+  const [findingSeries, setFindingSeries] = useState(false)
+  const seriesName = book?.seriesName
+  const seriesBooks = useLiveQuery(() => (seriesName ? db.books.where('seriesName').equals(seriesName).toArray() : []), [seriesName])
+  const seriesInfo = useSeriesInfo(seriesName)
 
   if (book === undefined || !copies || !journal || !shelves) return null
   if (book === null) return <main className="page"><BackButton /><p>This book isn't in your library.</p></main>
@@ -33,7 +40,11 @@ export default function BookPage() {
         <Cover book={book} width={120} to={false} />
         <div className="stack" style={{ gap: 6, minWidth: 0 }}>
           <h1 style={{ fontSize: 28, lineHeight: 1.05 }}>{book.title}</h1>
-          <p className="small muted">{authorLine(book)}</p>
+          <p className="small muted">
+            {book.authors.length
+              ? book.authors.map((a, i) => <span key={a}>{i > 0 && ', '}<Link to={`/author/${encodeURIComponent(a)}`}>{a}</Link></span>)
+              : authorLine(book)}
+          </p>
           {book.seriesName && (
             <Link to={`/series/${encodeURIComponent(book.seriesName)}`} className="small" style={{ fontWeight: 600, color: 'var(--wine)' }}>
               {book.seriesName}{book.seriesPosition != null ? ` · Book ${book.seriesPosition}` : ''} ›
@@ -64,6 +75,38 @@ export default function BookPage() {
         <p style={{ fontFamily: 'var(--serif)', fontSize: 22 }}>{book.rating ? `${book.rating} / 5` : 'Not rated'}</p>
         <p className="xs muted">Tap a star again for a half star</p>
       </section>
+
+      {book.seriesName && seriesBooks ? (
+        <section className="stack">
+          <div className="between">
+            <h2 style={{ fontSize: 20 }}>In this series</h2>
+            <Link to={`/series/${encodeURIComponent(book.seriesName)}`} className="small" style={{ fontWeight: 600 }}>See series</Link>
+          </div>
+          <SeriesList entries={mergeSeries(seriesBooks, seriesInfo)} info={seriesInfo} currentId={book.id} compact />
+        </section>
+      ) : (
+        <section className="card tight row" style={{ gap: 12 }}>
+          <span className="small muted" style={{ flex: 1 }}>
+            {findingSeries ? 'Looking for a series…' : book.seriesChecked ? 'No series found for this book.' : 'Not checked for a series yet.'}
+          </span>
+          <button
+            className="btn small"
+            disabled={findingSeries}
+            onClick={async () => {
+              setFindingSeries(true)
+              try {
+                const m = await enrichBook(book)
+                toast(m ? `Found: ${m.name}` : 'No series found. You can set one under Edit details.')
+              } catch {
+                toast("Couldn't reach the book databases. Try again later.")
+              }
+              setFindingSeries(false)
+            }}
+          >
+            Find series
+          </button>
+        </section>
+      )}
 
       <section className="stack">
         <h2 style={{ fontSize: 20 }}>Your reading history</h2>
@@ -187,6 +230,12 @@ function EditDetails({ book, onClose }: { book: Book; onClose: () => void }) {
       seriesPosition: f.seriesPosition ? Number(f.seriesPosition) : undefined,
       coverUrl: f.coverUrl.trim() || undefined,
     })
+    // A new series name means the cached link to the published series no longer applies: look it up again.
+    if ((f.seriesName.trim() || undefined) !== book.seriesName) {
+      await updateBook(book.id!, { seriesQid: undefined, seriesChecked: false })
+      const fresh = await db.books.get(book.id!)
+      if (fresh?.seriesName) enrichBook(fresh).catch(() => {})
+    }
     onClose()
   }
   return (

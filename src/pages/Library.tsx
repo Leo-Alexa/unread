@@ -4,7 +4,9 @@ import { useLiveQuery } from 'dexie-react-hooks'
 import { db, isOwned, isUnread, matchesRule, now, OWNERSHIPS, READING_STATUSES, type Book, type Ownership, type ReadingStatus, type Shelf, type ShelfRule } from '../db'
 import { Bar, Cover, Segmented, Sheet, Svg, toast } from '../components/ui'
 import { statusLabel } from '../lib/format'
-import { useBooks } from '../lib/hooks'
+import { useAllSeriesInfo, useBooks } from '../lib/hooks'
+import { backfillSeries, mergeSeries, useSeriesProgress } from '../lib/series'
+import { seriesCounts } from '../components/SeriesList'
 
 const FILTERS = ['All', 'Unread', 'Reading', 'Finished', 'Wishlist', 'Not owned'] as const
 type Filter = (typeof FILTERS)[number]
@@ -25,12 +27,15 @@ export default function Library() {
   const books = useBooks()
   const shelves = useLiveQuery(() => db.shelves.toArray(), [])
   const [params, setParams] = useSearchParams()
-  const tab = (params.get('tab') as 'All books' | 'Series' | 'Shelves') ?? 'All books'
+  const tab = (params.get('tab') as (typeof TABS)[number]) ?? 'All books'
   const filter = (params.get('filter') as Filter) ?? 'All'
   const shelfId = params.get('shelf') ? Number(params.get('shelf')) : undefined
   const [q, setQ] = useState('')
   const [sort, setSort] = useState<(typeof SORTS)[number]>('Recently added')
   const [creating, setCreating] = useState(false)
+  const [authorSort, setAuthorSort] = useState<'A–Z' | 'Most books'>('A–Z')
+  const allSeries = useAllSeriesInfo()
+  const progress = useSeriesProgress()
   const set = (k: string, v?: string) => {
     const p = new URLSearchParams(params)
     if (v) p.set(k, v)
@@ -55,11 +60,31 @@ export default function Library() {
         : b.addedAt.localeCompare(a.addedAt),
     )
 
-  const series = [...new Set(books.map((b) => b.seriesName).filter(Boolean) as string[])].map((name) => {
-    const s = books.filter((b) => b.seriesName === name)
-    const known = Math.max(s.length, ...s.map((b) => Math.floor(b.seriesPosition ?? 0)))
-    return { name, author: s[0].authors[0], known, read: s.filter((b) => b.status === 'Finished' || b.readCount > 0).length, owned: s.filter(isOwned).length }
-  })
+  const matchesQ = (...xs: (string | undefined)[]) => !ql || xs.some((x) => x?.toLowerCase().includes(ql))
+  const seriesInfo = new Map((allSeries ?? []).map((i) => [i.name, i]))
+  const series = [...new Set(books.map((b) => b.seriesName).filter(Boolean) as string[])]
+    .map((name) => {
+      const mine = books.filter((b) => b.seriesName === name)
+      const info = seriesInfo.get(name)
+      const counts = seriesCounts(mergeSeries(mine, info))
+      return { name, author: info?.author ?? mine[0].authors[0], mine: mine.sort((a, b) => (a.seriesPosition ?? 99) - (b.seriesPosition ?? 99)), complete: !!info, ...counts }
+    })
+    .filter((s) => matchesQ(s.name, s.author))
+    .sort((a, b) => sortKey(a.name).localeCompare(sortKey(b.name)))
+
+  const authors = [...new Set(books.flatMap((b) => b.authors))]
+    .map((name) => {
+      const mine = books.filter((b) => b.authors.includes(name))
+      return {
+        name,
+        mine,
+        read: mine.filter((b) => b.status === 'Finished' || b.readCount > 0).length,
+        owned: mine.filter(isOwned).length,
+        series: new Set(mine.map((b) => b.seriesName).filter(Boolean)).size,
+      }
+    })
+    .filter((a) => matchesQ(a.name))
+    .sort((a, b) => (authorSort === 'Most books' ? b.mine.length - a.mine.length : 0) || byLastName(a.name).localeCompare(byLastName(b.name)))
 
   return (
     <main className="page" style={{ gap: 20 }}>
@@ -80,7 +105,7 @@ export default function Library() {
         <button className="stat" style={{ textAlign: 'left' }} onClick={() => set('filter', 'Unread')}><b style={{ color: 'var(--wine)' }}>{unread.length}</b><span>Owned, unread</span></button>
       </div>
 
-      <Segmented label="Library view" options={['All books', 'Series', 'Shelves'] as const} value={tab} onChange={(v) => set('tab', v === 'All books' ? undefined : v)} />
+      <Segmented label="Library view" options={TABS} value={tab} onChange={(v) => set('tab', v === 'All books' ? undefined : v)} />
 
       {tab === 'All books' && (
         <div className="stack" style={{ gap: 16 }}>
@@ -125,15 +150,59 @@ export default function Library() {
 
       {tab === 'Series' && (
         <div className="stack">
-          {series.length === 0 && <p className="empty muted">Set a series on any book page and it will appear here.</p>}
+          {progress.running && (
+            <p className="xs muted" role="status">Finding series for your books… {progress.done} of {progress.total}</p>
+          )}
+          {series.length === 0 && !progress.running && (
+            <div className="empty">
+              <p className="muted">{ql ? 'No series match.' : 'No series yet. Books are checked online when added, or set one under a book’s Edit details.'}</p>
+              {!ql && books.length > 0 && <button className="btn" onClick={() => backfillSeries({ recheck: true })}>Look up series for my books</button>}
+            </div>
+          )}
           {series.map((s) => (
-            <Link key={s.name} to={`/series/${encodeURIComponent(s.name)}`} className="card tight stack" style={{ gap: 8, color: 'var(--ink)' }}>
-              <span style={{ fontFamily: 'var(--serif)', fontSize: 18 }}>{s.name}</span>
-              <span className="xs muted">{s.author}</span>
-              <span className="grid2 xs" style={{ gap: 12 }}>
-                <span className="stack" style={{ gap: 4 }}>Read {s.read} / {s.known}<Bar pct={(s.read / s.known) * 100} /></span>
-                <span className="stack" style={{ gap: 4 }}>Owned {s.owned} / {s.known}<Bar tone="wine" pct={(s.owned / s.known) * 100} /></span>
+            <Link key={s.name} to={`/series/${encodeURIComponent(s.name)}`} className="card tight stack" style={{ gap: 10, color: 'var(--ink)' }}>
+              <span className="row" style={{ gap: 12, alignItems: 'flex-start' }}>
+                <CoverStack books={s.mine} />
+                <span className="stack" style={{ gap: 3, flex: 1, minWidth: 0 }}>
+                  <span style={{ fontFamily: 'var(--serif)', fontSize: 18 }}>{s.name}</span>
+                  <span className="xs muted">{s.author} · {s.mine.length} of {s.total} in your library</span>
+                </span>
               </span>
+              <span className="grid2 xs" style={{ gap: 12 }}>
+                <span className="stack" style={{ gap: 4 }}>Read {s.read} / {s.total}<Bar pct={(s.read / s.total) * 100} /></span>
+                <span className="stack" style={{ gap: 4 }}>Owned {s.owned} / {s.total}<Bar tone="wine" pct={(s.owned / s.total) * 100} /></span>
+              </span>
+            </Link>
+          ))}
+          {series.length > 0 && !progress.running && (
+            <button className="link-btn" style={{ alignSelf: 'center', color: 'var(--muted)' }} onClick={() => backfillSeries({ recheck: true })}>Check again for books missing a series</button>
+          )}
+        </div>
+      )}
+
+      {tab === 'Authors' && (
+        <div className="stack">
+          <div className="between" style={{ alignItems: 'center' }}>
+            <p className="xs muted">{authors.length} author{authors.length === 1 ? '' : 's'}</p>
+            <label className="xs muted row" style={{ gap: 6 }}>
+              Sort
+              <select value={authorSort} onChange={(e) => setAuthorSort(e.target.value as typeof authorSort)} style={{ border: 0, background: 'none', fontWeight: 600, color: 'var(--green)', fontSize: 13 }}>
+                <option>A–Z</option>
+                <option>Most books</option>
+              </select>
+            </label>
+          </div>
+          {authors.length === 0 && <p className="empty muted">{ql ? 'No authors match.' : 'Authors appear here as you add books.'}</p>}
+          {authors.map((a) => (
+            <Link key={a.name} to={`/author/${encodeURIComponent(a.name)}`} className="card tight row" style={{ gap: 12, color: 'var(--ink)' }}>
+              <CoverStack books={a.mine} />
+              <span className="stack" style={{ gap: 3, flex: 1, minWidth: 0 }}>
+                <span style={{ fontFamily: 'var(--serif)', fontSize: 18 }}>{a.name}</span>
+                <span className="xs muted">
+                  {a.mine.length} book{a.mine.length === 1 ? '' : 's'} · {a.read} read · {a.owned} owned{a.series ? ` · ${a.series} series` : ''}
+                </span>
+              </span>
+              <span className="muted"><Svg i="chevron" size={20} stroke={2} /></span>
             </Link>
           ))}
         </div>
@@ -164,6 +233,24 @@ export default function Library() {
       )}
       {creating && <NewShelf onClose={() => setCreating(false)} />}
     </main>
+  )
+}
+
+const TABS = ['All books', 'Series', 'Authors', 'Shelves'] as const
+const sortKey = (s: string) => s.replace(/^(the|a|an)\s+/i, '')
+const byLastName = (n: string) => { const p = n.trim().split(/\s+/); return `${p.at(-1)} ${p.slice(0, -1).join(' ')}` }
+
+/** Up to three covers fanned out, for a series or author row. */
+function CoverStack({ books }: { books: Book[] }) {
+  const shown = books.slice(0, 3)
+  return (
+    <span style={{ position: 'relative', width: 40 + (shown.length - 1) * 14, height: 60, flexShrink: 0 }} aria-hidden="true">
+      {shown.map((b, i) => (
+        <span key={b.id} style={{ position: 'absolute', left: i * 14, top: 0, zIndex: 3 - i }}>
+          <Cover book={b} width={40} to={false} />
+        </span>
+      ))}
+    </span>
   )
 }
 
